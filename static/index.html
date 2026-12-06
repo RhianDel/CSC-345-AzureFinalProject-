@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LectureAI</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --text:#1c2430; --muted:#5d6877; --accent:#0b5fff; --line:#dfe3ea; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#12161c; --card:#1b212a; --text:#e8ecf2; --muted:#9aa5b4; --accent:#6c9cff; --line:#2c3541; }
+  }
+  body { font-family: system-ui, sans-serif; background:var(--bg); color:var(--text); margin:0; }
+  main { max-width: 820px; margin: 0 auto; padding: 24px 16px 64px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; margin-top:16px; }
+  h1 { margin:0 0 4px; } h2 { font-size:1rem; margin:0 0 8px; }
+  .muted { color:var(--muted); font-size:.9rem; }
+  button { background:var(--accent); color:#fff; border:0; border-radius:6px; padding:8px 14px; font-size:.95rem; cursor:pointer; }
+  button.secondary { background:transparent; color:var(--accent); border:1px solid var(--accent); }
+  button:disabled { opacity:.5; cursor:default; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-top:8px; }
+  .tag { display:inline-block; background:var(--bg); border:1px solid var(--line); border-radius:999px; padding:3px 10px; margin:3px 4px 3px 0; font-size:.88rem; }
+  table { border-collapse:collapse; width:100%; font-size:.9rem; }
+  th, td { text-align:left; border-bottom:1px solid var(--line); padding:6px 8px; }
+  audio { width:100%; margin-top:8px; }
+  #error { color:#d93025; }
+  #results { display:none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>LectureAI</h1>
+  <p class="muted">Record or upload a lecture clip to get a transcript, key terms, tone and a spoken summary.</p>
+
+  <section class="card">
+    <h2>1. Audio input</h2>
+    <div class="row">
+      <button id="rec" class="secondary">Start recording</button>
+      <span id="recStatus" class="muted"></span>
+    </div>
+    <audio id="preview" controls style="display:none"></audio>
+    <div class="row">
+      <label for="file" class="muted">or upload a file (.wav, .mp3, .m4a, .ogg, .webm):</label>
+      <input type="file" id="file" accept=".wav,.mp3,.ogg,.opus,.webm,.m4a,.aac">
+    </div>
+    <div class="row">
+      <label for="voice" class="muted">Summary voice:</label>
+      <select id="voice"></select>
+      <button id="submit">Submit</button>
+    </div>
+    <p id="status" class="muted"></p>
+    <p id="error"></p>
+  </section>
+
+  <div id="results">
+    <section class="card"><h2>Spoken summary</h2><p id="summary"></p><audio id="tts" controls></audio></section>
+    <section class="card"><h2>Transcript</h2><p class="muted" id="meta"></p><p id="transcript"></p></section>
+    <section class="card"><h2>Key phrases</h2><div id="phrases"></div><p class="muted" id="ktpm"></p></section>
+    <section class="card"><h2>Named entities</h2><table><thead><tr><th>Text</th><th>Category</th><th>Confidence</th></tr></thead><tbody id="entities"></tbody></table></section>
+    <section class="card"><h2>Sentiment</h2><p id="sentiment"></p></section>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let recorder = null, chunks = [], recordedBlob = null, recordedName = null;
+
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+
+fetch("/voices").then(r => r.json()).then(v => {
+  for (const [id, label] of Object.entries(v)) {
+    const o = el("option", label); o.value = id; $("voice").appendChild(o);
+  }
+});
+
+$("rec").onclick = async () => {
+  if (recorder && recorder.state === "recording") { recorder.stop(); return; }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const mime = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"]
+      .find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m));
+    recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : {});
+    chunks = [];
+    recorder.ondataavailable = (e) => chunks.push(e.data);
+    recorder.onstop = () => {
+      stream.getTracks().forEach(t => t.stop());
+      const type = recorder.mimeType || "audio/webm";
+      recordedBlob = new Blob(chunks, { type });
+      recordedName = type.includes("mp4") ? "recording.m4a" : "recording.webm";
+      $("preview").src = URL.createObjectURL(recordedBlob);
+      $("preview").style.display = "block";
+      $("file").value = "";
+      $("rec").textContent = "Record again";
+      $("recStatus").textContent = "Recording saved.";
+    };
+    recorder.start();
+    $("rec").textContent = "Stop recording";
+    $("recStatus").textContent = "Recording...";
+  } catch (err) {
+    $("error").textContent = "Microphone unavailable: " + err.message + " (needs HTTPS or localhost).";
+  }
+};
+
+$("file").onchange = () => { recordedBlob = null; $("preview").style.display = "none"; };
+
+$("submit").onclick = async () => {
+  $("error").textContent = "";
+  const file = $("file").files[0];
+  const fd = new FormData();
+  if (file) fd.append("audio", file, file.name);
+  else if (recordedBlob) fd.append("audio", recordedBlob, recordedName);
+  else { $("error").textContent = "Record or choose an audio file first."; return; }
+  fd.append("voice", $("voice").value);
+  $("submit").disabled = true;
+  $("status").textContent = "Processing... this can take a while for longer clips.";
+  try {
+    const res = await fetch("/process", { method: "POST", body: fd });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+    render(data);
+    $("status").textContent = "Done.";
+  } catch (err) {
+    $("status").textContent = "";
+    $("error").textContent = "Error: " + err.message;
+  } finally {
+    $("submit").disabled = false;
+  }
+};
+
+function render(d) {
+  $("results").style.display = "block";
+  $("summary").textContent = d.summary_text;
+  $("tts").src = "data:audio/mp3;base64," + d.audio_base64;
+  $("meta").textContent = "Language: " + d.language + " | Duration: " + d.duration_seconds +
+    " s | Confidence: " + d.confidence;
+  $("transcript").textContent = d.transcript;
+  const phrases = $("phrases"); phrases.replaceChildren();
+  d.key_phrases.forEach(p => phrases.appendChild(el("span", p, "tag")));
+  $("ktpm").textContent = "Key terms per minute: " + d.key_terms_per_minute;
+  const body = $("entities"); body.replaceChildren();
+  d.entities.forEach(e => {
+    const tr = el("tr");
+    tr.append(el("td", e.text), el("td", e.category + (e.subcategory ? " / " + e.subcategory : "")),
+              el("td", String(e.confidence)));
+    body.appendChild(tr);
+  });
+  const s = d.sentiment;
+  $("sentiment").textContent = s.label + " (confidence " + s.confidence + ") - positive " +
+    s.scores.positive + ", neutral " + s.scores.neutral + ", negative " + s.scores.negative;
+}
+</script>
+</body>
+</html>

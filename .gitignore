@@ -1,0 +1,11 @@
+.env
+.venv/
+node_modules/
+__pycache__/
+*.pyc
+temp_audio/
+*.wav
+*.mp3
+*.db
+response.json
+*.aiff
