@@ -61,6 +61,11 @@ def init_db():
             done INTEGER NOT NULL DEFAULT 0
         );
         """)
+        # One-time cleanup of duplicates created before dedupe existed.
+        c.execute("DELETE FROM reminders WHERE id NOT IN "
+                  "(SELECT MIN(id) FROM reminders GROUP BY text, COALESCE(due_date, ''))")
+        c.execute("DELETE FROM flashcards WHERE id NOT IN "
+                  "(SELECT MIN(id) FROM flashcards GROUP BY term, definition)")
 
 
 def save_lecture(title, stt, lang, notes):
@@ -72,10 +77,16 @@ def save_lecture(title, stt, lang, notes):
              stt["duration_seconds"], stt["confidence"], lang["sentiment"]["label"],
              notes["summary"]["text"], json.dumps(lang["key_phrases"])))
         lecture_id = cur.lastrowid
-        c.executemany("INSERT INTO flashcards (lecture_id, term, definition) VALUES (?,?,?)",
-                      [(lecture_id, f["term"], f["definition"]) for f in notes["flashcards"]])
-        c.executemany("INSERT INTO reminders (lecture_id, text, due_text, due_date) VALUES (?,?,?,?)",
-                      [(lecture_id, r["text"], r["due_text"], r["due_date"]) for r in notes["reminders"]])
+        for f in notes["flashcards"]:
+            if not c.execute("SELECT 1 FROM flashcards WHERE term = ? AND definition = ?",
+                             (f["term"], f["definition"])).fetchone():
+                c.execute("INSERT INTO flashcards (lecture_id, term, definition) VALUES (?,?,?)",
+                          (lecture_id, f["term"], f["definition"]))
+        for r in notes["reminders"]:
+            if not c.execute("SELECT 1 FROM reminders WHERE text = ? AND COALESCE(due_date, '') = COALESCE(?, '')",
+                             (r["text"], r["due_date"])).fetchone():
+                c.execute("INSERT INTO reminders (lecture_id, text, due_text, due_date) VALUES (?,?,?,?)",
+                          (lecture_id, r["text"], r["due_text"], r["due_date"]))
     return lecture_id
 
 
