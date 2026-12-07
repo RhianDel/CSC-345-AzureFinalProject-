@@ -1,5 +1,7 @@
 # ruff: noqa: E402
 # app.py - Application Insights MUST be initialised before Flask or any Azure SDK import.
+from collections import defaultdict
+import statistics
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -136,18 +138,18 @@ def emit_pipeline_event(stt, lang, audio_format, success=True, error_stage=None,
         span.set_attribute("error.message", error_msg or "")
         span.record_exception(Exception(error_msg or "pipeline error"))
 
-
-def log_pipeline_call(stt, lang, timings, key_terms_per_min):
+def log_pipeline_call(stt_result, lang_result, timings):
+    """Call this at the end of every /process execution."""
     session_log.append({
-        "confidence": stt["confidence"],
-        "language": stt["language"],
-        "entity_count": len(lang["entities"]),
-        "sentiment": lang["sentiment"]["label"],
-        "key_terms_per_minute": key_terms_per_min,
+        "confidence": stt_result["confidence"],
+        "language": stt_result["language"],
+        "entity_count": len(lang_result["entities"]),
+        "sentiment": lang_result["sentiment"]["label"],
         "stt_ms": timings["stt_ms"],
         "language_ms": timings["language_ms"],
         "tts_ms": timings["tts_ms"],
     })
+
 
 
 # ----------------------------------------------------------------- audio helpers
@@ -562,7 +564,7 @@ def process():
         notes["lecture_id"] = features.save_lecture(title, stt, lang, notes)
         emit_pipeline_metrics(stt, lang, tts, timings, audio_format, kt_per_min, notes)
         emit_pipeline_event(stt, lang, audio_format)  # current span = the request span
-        log_pipeline_call(stt, lang, timings, kt_per_min)
+        log_pipeline_call(stt, lang, timings)
         return jsonify({**stt, **lang, **tts, "key_terms_per_minute": kt_per_min, "notes": notes,
                         "stage_timings_ms": {k: round(v, 1) for k, v in timings.items()}}), 200
     except Exception as e:
@@ -605,33 +607,31 @@ def reminder_done(reminder_id):
 
 
 # ----------------------------------------------------------------- G8
-def percentile(values, pct):
-    if not values:
-        return None
-    ordered = sorted(values)
-    return ordered[min(len(ordered) - 1, max(0, math.ceil(len(ordered) * pct) - 1))]
 
-
-@app.get("/telemetry-summary")
+@app.route("/telemetry-summary", methods=["GET"])
 def telemetry_summary():
     if not session_log:
         return jsonify({"message": "No calls yet"})
-    confs = [e["confidence"] for e in session_log if e["confidence"] is not None]
-    ktpm = [e["key_terms_per_minute"] for e in session_log if e["key_terms_per_minute"] is not None]
+
+    confidences = [e["confidence"] for e in session_log]
+
     return jsonify({
         "total_calls": len(session_log),
-        "avg_confidence": round(statistics.mean(confs), 3) if confs else None,
-        "min_confidence": round(min(confs), 3) if confs else None,
-        "avg_key_terms_per_minute": round(statistics.mean(ktpm), 2) if ktpm else None,
-        "p95_stt_ms": round(percentile([e["stt_ms"] for e in session_log], 0.95), 1),
-        "p95_language_ms": round(percentile([e["language_ms"] for e in session_log], 0.95), 1),
-        "p95_tts_ms": round(percentile([e["tts_ms"] for e in session_log], 0.95), 1),
+        "avg_confidence":
+            round(statistics.mean(confidences), 3),
+        "min_confidence":
+            round(min(confidences), 3),
+        "p95_stt_ms": round(sorted(
+            [e["stt_ms"] for e in session_log]
+        )[int(len(session_log)*0.95)-1], 1),
         "sentiment_breakdown": {
-            s: sum(1 for e in session_log if e["sentiment"] == s)
-            for s in ["positive", "neutral", "negative", "mixed"]},
-        "calls": session_log[-10:],
+            s: sum(1 for e in session_log
+                   if e["sentiment"] == s)
+            for s in
+            ["positive", "neutral", "negative"]
+        },
+        "calls": session_log[-10:]  # last 10
     })
-
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))
