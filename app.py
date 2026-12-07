@@ -30,6 +30,8 @@ from flask import Flask, jsonify, request, send_from_directory
 from opentelemetry import metrics, trace
 from werkzeug.exceptions import RequestEntityTooLarge
 
+import features
+
 
 def require_env(name):
     value = os.environ.get(name)
@@ -57,6 +59,7 @@ CHUNK_CHARS = 5000  # Language sync APIs allow 5,120 characters per document
 
 app = Flask(__name__, static_folder="static")
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
+features.init_db()
 
 # ----------------------------------------------------------------- telemetry (G3-G5)
 tracer = trace.get_tracer("memo-analyzer")
@@ -70,9 +73,12 @@ keyphrase_count_gauge = meter.create_gauge("language_keyphrase_count")
 sentiment_gauge = meter.create_gauge("language_sentiment")
 tts_char_count_gauge = meter.create_gauge("tts_char_count")
 key_terms_per_minute_gauge = meter.create_gauge("key_terms_per_minute")  # domain metric
+flashcard_count_gauge = meter.create_gauge("flashcard_count")
+reminder_count_gauge = meter.create_gauge("reminder_count")
 stage_stt_hist = meter.create_histogram("stage_stt_ms")
 stage_language_hist = meter.create_histogram("stage_language_ms")
 stage_tts_hist = meter.create_histogram("stage_tts_ms")
+stage_notes_hist = meter.create_histogram("stage_notes_ms")
 
 SENTIMENT_MAP = {"positive": 1.0, "neutral": 0.0, "negative": -1.0}
 session_log = []
@@ -92,7 +98,7 @@ def stage_span(span_name, timing_key, state):
             state["timings"][timing_key] = ms
 
 
-def emit_pipeline_metrics(stt, lang, tts, timings, audio_format, key_terms_per_min):
+def emit_pipeline_metrics(stt, lang, tts, timings, audio_format, key_terms_per_min, notes):
     attrs = {"audio_format": audio_format, "language": stt["language"] or "unknown"}
     if stt["confidence"] is not None:
         stt_confidence_gauge.set(stt["confidence"], attrs)
@@ -108,6 +114,9 @@ def emit_pipeline_metrics(stt, lang, tts, timings, audio_format, key_terms_per_m
     stage_stt_hist.record(timings["stt_ms"], attrs)
     stage_language_hist.record(timings["language_ms"], attrs)
     stage_tts_hist.record(timings["tts_ms"], attrs)
+    flashcard_count_gauge.set(len(notes["flashcards"]), attrs)
+    reminder_count_gauge.set(len(notes["reminders"]), attrs)
+    stage_notes_hist.record(timings["notes_ms"], attrs)
 
 
 def emit_pipeline_event(stt, lang, audio_format, success=True, error_stage=None, error_msg=None):
@@ -513,15 +522,21 @@ def run_pipeline(upload, ext, voice, temp_paths, state):
 
     lang_hint = (stt["language"] or "").split("-")[0] or None
     with stage_span("stage.language_analysis", "language_ms", state) as span:
-        _, lang = analyze_text(stt["transcript"], lang_hint)
+        client, lang = analyze_text(stt["transcript"], lang_hint)
         span.set_attribute("entity_count", len(lang["entities"]))
         span.set_attribute("sentiment", lang["sentiment"]["label"])
+
+    with stage_span("stage.notes_generation", "notes_ms", state) as span:
+        notes = features.generate_notes(client, stt["transcript"], lang, lang_hint)
+        span.set_attribute("flashcard_count", len(notes["flashcards"]))
+        span.set_attribute("reminder_count", len(notes["reminders"]))
+        span.set_attribute("summary.source", notes["summary"]["source"])
 
     with stage_span("stage.text_to_speech", "tts_ms", state) as span:
         tts = synthesize(build_summary(lang), voice)
         span.set_attribute("char_count", tts["char_count"])
 
-    return stt, lang, tts
+    return stt, lang, tts, notes
 
 
 @app.post("/process")
@@ -538,15 +553,17 @@ def process():
     try:
         with tracer.start_as_current_span("pipeline.process") as root:
             root.set_attribute("audio.format", audio_format)
-            stt, lang, tts = run_pipeline(upload, ext, voice, temp_paths, state)
+            stt, lang, tts, notes = run_pipeline(upload, ext, voice, temp_paths, state)
 
         duration = stt["duration_seconds"]
         kt_per_min = round(len(lang["key_phrases"]) / (duration / 60.0), 2) if duration else None
         timings = state["timings"]
-        emit_pipeline_metrics(stt, lang, tts, timings, audio_format, kt_per_min)
+        title = request.form.get("title") or os.path.splitext(upload.filename)[0]
+        notes["lecture_id"] = features.save_lecture(title, stt, lang, notes)
+        emit_pipeline_metrics(stt, lang, tts, timings, audio_format, kt_per_min, notes)
         emit_pipeline_event(stt, lang, audio_format)  # current span = the request span
         log_pipeline_call(stt, lang, timings, kt_per_min)
-        return jsonify({**stt, **lang, **tts, "key_terms_per_minute": kt_per_min,
+        return jsonify({**stt, **lang, **tts, "key_terms_per_minute": kt_per_min, "notes": notes,
                         "stage_timings_ms": {k: round(v, 1) for k, v in timings.items()}}), 200
     except Exception as e:
         emit_pipeline_event(None, None, audio_format, success=False,
@@ -554,6 +571,37 @@ def process():
         return error_response(e)
     finally:
         cleanup(temp_paths)
+
+
+# ----------------------------------------------------------------- Track 1: stored notes
+@app.get("/notes")
+def notes_list():
+    return jsonify(features.list_lectures())
+
+
+@app.get("/notes/<int:lecture_id>")
+def notes_detail(lecture_id):
+    lecture = features.get_lecture(lecture_id)
+    if lecture is None:
+        return jsonify(error="Lecture not found."), 404
+    return jsonify(lecture)
+
+
+@app.get("/flashcards")
+def flashcards_list():
+    return jsonify(features.list_flashcards(request.args.get("lecture_id", type=int)))
+
+
+@app.get("/reminders")
+def reminders_list():
+    return jsonify(features.list_reminders(include_done=request.args.get("all") == "1"))
+
+
+@app.post("/reminders/<int:reminder_id>/done")
+def reminder_done(reminder_id):
+    if not features.mark_reminder_done(reminder_id):
+        return jsonify(error="Reminder not found."), 404
+    return jsonify(ok=True)
 
 
 # ----------------------------------------------------------------- G8
