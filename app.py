@@ -56,7 +56,7 @@ DEFAULT_VOICE = "en-US-JennyNeural"
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 CONVERT_EXTENSIONS = {".mp3", ".ogg", ".opus", ".webm", ".m4a", ".aac"}
 ALLOWED_EXTENSIONS = {".wav"} | CONVERT_EXTENSIONS
-RECOGNITION_TIMEOUT_SECONDS = 180
+RECOGNITION_TIMEOUT_SECONDS = 900
 CHUNK_CHARS = 5000  # Language sync APIs allow 5,120 characters per document
 
 app = Flask(__name__, static_folder="static")
