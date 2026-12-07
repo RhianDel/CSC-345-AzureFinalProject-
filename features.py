@@ -44,7 +44,8 @@ def init_db():
             confidence REAL,
             sentiment TEXT,
             summary TEXT,
-            key_terms TEXT
+            key_terms TEXT,
+            user_id TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS flashcards (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -61,48 +62,51 @@ def init_db():
             done INTEGER NOT NULL DEFAULT 0
         );
         """)
-        # One-time cleanup of duplicates created before dedupe existed.
-        c.execute("DELETE FROM reminders WHERE id NOT IN "
-                  "(SELECT MIN(id) FROM reminders GROUP BY text, COALESCE(due_date, ''))")
-        c.execute("DELETE FROM flashcards WHERE id NOT IN "
-                  "(SELECT MIN(id) FROM flashcards GROUP BY term, definition)")
+        # Migrate existing databases without assigning old notes to strangers.
+        columns = {row["name"] for row in c.execute("PRAGMA table_info(lectures)")}
+        if "user_id" not in columns:
+            c.execute("ALTER TABLE lectures ADD COLUMN user_id TEXT")
+        c.execute("CREATE INDEX IF NOT EXISTS lectures_user_id ON lectures(user_id)")
 
 
-def save_lecture(title, stt, lang, notes):
+def save_lecture(title, stt, lang, notes, user_id):
     with db() as c:
         cur = c.execute(
             "INSERT INTO lectures (created_at, title, language, duration_seconds, confidence,"
-            " sentiment, summary, key_terms) VALUES (?,?,?,?,?,?,?,?)",
+            " sentiment, summary, key_terms, user_id) VALUES (?,?,?,?,?,?,?,?,?)",
             (datetime.now(timezone.utc).isoformat(timespec="seconds"), title, stt["language"],
              stt["duration_seconds"], stt["confidence"], lang["sentiment"]["label"],
-             notes["summary"]["text"], json.dumps(lang["key_phrases"])))
+             notes["summary"]["text"], json.dumps(lang["key_phrases"]), user_id))
         lecture_id = cur.lastrowid
         for f in notes["flashcards"]:
-            if not c.execute("SELECT 1 FROM flashcards WHERE term = ? AND definition = ?",
-                             (f["term"], f["definition"])).fetchone():
+            if not c.execute("SELECT 1 FROM flashcards f JOIN lectures l ON l.id = f.lecture_id "
+                             "WHERE l.user_id = ? AND f.term = ? AND f.definition = ?",
+                             (user_id, f["term"], f["definition"])).fetchone():
                 c.execute("INSERT INTO flashcards (lecture_id, term, definition) VALUES (?,?,?)",
                           (lecture_id, f["term"], f["definition"]))
         for r in notes["reminders"]:
-            if not c.execute("SELECT 1 FROM reminders WHERE text = ? AND COALESCE(due_date, '') = COALESCE(?, '')",
-                             (r["text"], r["due_date"])).fetchone():
+            if not c.execute("SELECT 1 FROM reminders r JOIN lectures l ON l.id = r.lecture_id "
+                             "WHERE l.user_id = ? AND r.text = ? AND COALESCE(r.due_date, '') = COALESCE(?, '')",
+                             (user_id, r["text"], r["due_date"])).fetchone():
                 c.execute("INSERT INTO reminders (lecture_id, text, due_text, due_date) VALUES (?,?,?,?)",
                           (lecture_id, r["text"], r["due_text"], r["due_date"]))
     return lecture_id
 
 
-def list_lectures():
+def list_lectures(user_id):
     with db() as c:
         rows = c.execute("SELECT id, created_at, title, language, duration_seconds, sentiment, summary"
-                         " FROM lectures ORDER BY id DESC").fetchall()
+                         " FROM lectures WHERE user_id = ? ORDER BY id DESC", (user_id,)).fetchall()
     return [dict(r) for r in rows]
 
 
-def get_lecture(lecture_id):
+def get_lecture(lecture_id, user_id):
     with db() as c:
-        row = c.execute("SELECT * FROM lectures WHERE id = ?", (lecture_id,)).fetchone()
+        row = c.execute("SELECT * FROM lectures WHERE id = ? AND user_id = ?", (lecture_id, user_id)).fetchone()
         if row is None:
             return None
         lecture = dict(row)
+        lecture.pop("user_id", None)
         lecture["key_terms"] = json.loads(lecture["key_terms"] or "[]")
         lecture["flashcards"] = [dict(r) for r in c.execute(
             "SELECT id, term, definition FROM flashcards WHERE lecture_id = ?", (lecture_id,))]
@@ -111,29 +115,32 @@ def get_lecture(lecture_id):
     return lecture
 
 
-def list_flashcards(lecture_id=None):
-    sql = "SELECT id, lecture_id, term, definition FROM flashcards"
-    args = ()
+def list_flashcards(user_id, lecture_id=None):
+    sql = ("SELECT f.id, f.lecture_id, f.term, f.definition FROM flashcards f "
+           "JOIN lectures l ON l.id = f.lecture_id WHERE l.user_id = ?")
+    args = (user_id,)
     if lecture_id is not None:
-        sql += " WHERE lecture_id = ?"
-        args = (lecture_id,)
+        sql += " AND f.lecture_id = ?"
+        args += (lecture_id,)
     with db() as c:
-        return [dict(r) for r in c.execute(sql + " ORDER BY id DESC", args)]
+        return [dict(r) for r in c.execute(sql + " ORDER BY f.id DESC", args)]
 
 
-def list_reminders(include_done=False):
-    sql = "SELECT id, lecture_id, text, due_text, due_date, done FROM reminders"
+def list_reminders(user_id, include_done=False):
+    sql = ("SELECT r.id, r.lecture_id, r.text, r.due_text, r.due_date, r.done FROM reminders r "
+           "JOIN lectures l ON l.id = r.lecture_id WHERE l.user_id = ?")
     if not include_done:
-        sql += " WHERE done = 0"
+        sql += " AND r.done = 0"
     # Dated reminders first (soonest first), undated last.
-    sql += " ORDER BY due_date IS NULL, due_date, id"
+    sql += " ORDER BY r.due_date IS NULL, r.due_date, r.id"
     with db() as c:
-        return [dict(r) for r in c.execute(sql)]
+        return [dict(r) for r in c.execute(sql, (user_id,))]
 
 
-def mark_reminder_done(reminder_id):
+def mark_reminder_done(reminder_id, user_id):
     with db() as c:
-        cur = c.execute("UPDATE reminders SET done = 1 WHERE id = ?", (reminder_id,))
+        cur = c.execute("UPDATE reminders SET done = 1 WHERE id = ? AND lecture_id IN "
+                        "(SELECT id FROM lectures WHERE user_id = ?)", (reminder_id, user_id))
         return cur.rowcount > 0
 
 
