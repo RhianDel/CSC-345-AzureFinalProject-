@@ -8,8 +8,4 @@ def init_telemetry():
     """Call this before any other setup in your application."""
     connection_string = os.environ.get("APPLICATIONINSIGHTS_CONNECTION_STRING")
     if not connection_string:
-        print("WARNING: APPLICATIONINSIGHTS_CONNECTION_STRING not set - "
-              "telemetry will NOT be sent to Application Insights.")
-        return
-    configure_azure_monitor(connection_string=connection_string)
-    print("Application Insights initialized.")
+       raise ValueError("APPLICATIONINSIGHTS_CONNECTION_STRING not set in .env")
