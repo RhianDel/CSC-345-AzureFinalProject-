@@ -1,5 +1,6 @@
 # ruff: noqa: E402
 # app.py - Application Insights MUST be initialised before Flask or any Azure SDK import.
+
 from collections import defaultdict
 import statistics
 from dotenv import load_dotenv
@@ -28,7 +29,7 @@ import azure.cognitiveservices.speech as speechsdk
 from azure.ai.textanalytics import TextAnalyticsClient
 from azure.core.credentials import AzureKeyCredential
 from azure.core.exceptions import HttpResponseError
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, jsonify, request, send_from_directory, abort
 from opentelemetry import metrics, trace
 from werkzeug.exceptions import RequestEntityTooLarge
 
@@ -62,6 +63,25 @@ CHUNK_CHARS = 5000  # Language sync APIs allow 5,120 characters per document
 app = Flask(__name__, static_folder="static")
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
 features.init_db()
+
+
+def get_current_user():
+    # Trust this header only behind Azure App Service built-in authentication.
+    user_id = request.headers.get("X-MS-CLIENT-PRINCIPAL-ID")
+    if not user_id:
+        abort(401)
+    return user_id
+
+
+@app.before_request
+def require_authenticated_user():
+    get_current_user()
+
+
+@app.get("/user")
+def current_user():
+    return jsonify({"user_id": get_current_user(),
+                    "name": request.headers.get("X-MS-CLIENT-PRINCIPAL-NAME")})
 
 # ----------------------------------------------------------------- telemetry (G3-G5)
 tracer = trace.get_tracer("memo-analyzer")
@@ -138,18 +158,19 @@ def emit_pipeline_event(stt, lang, audio_format, success=True, error_stage=None,
         span.set_attribute("error.message", error_msg or "")
         span.record_exception(Exception(error_msg or "pipeline error"))
 
-def log_pipeline_call(stt_result, lang_result, timings):
-    """Call this at the end of every /process execution."""
+
+def log_pipeline_call(stt, lang, timings, key_terms_per_min):
     session_log.append({
-        "confidence": stt_result["confidence"],
-        "language": stt_result["language"],
-        "entity_count": len(lang_result["entities"]),
-        "sentiment": lang_result["sentiment"]["label"],
+        "user_id": get_current_user(),
+        "confidence": stt["confidence"],
+        "language": stt["language"],
+        "entity_count": len(lang["entities"]),
+        "sentiment": lang["sentiment"]["label"],
+        "key_terms_per_minute": key_terms_per_min,
         "stt_ms": timings["stt_ms"],
         "language_ms": timings["language_ms"],
         "tts_ms": timings["tts_ms"],
     })
-
 
 
 # ----------------------------------------------------------------- audio helpers
@@ -561,10 +582,10 @@ def process():
         kt_per_min = round(len(lang["key_phrases"]) / (duration / 60.0), 2) if duration else None
         timings = state["timings"]
         title = request.form.get("title") or os.path.splitext(upload.filename)[0]
-        notes["lecture_id"] = features.save_lecture(title, stt, lang, notes)
+        notes["lecture_id"] = features.save_lecture(title, stt, lang, notes, get_current_user())
         emit_pipeline_metrics(stt, lang, tts, timings, audio_format, kt_per_min, notes)
         emit_pipeline_event(stt, lang, audio_format)  # current span = the request span
-        log_pipeline_call(stt, lang, timings)
+        log_pipeline_call(stt, lang, timings, kt_per_min)
         return jsonify({**stt, **lang, **tts, "key_terms_per_minute": kt_per_min, "notes": notes,
                         "stage_timings_ms": {k: round(v, 1) for k, v in timings.items()}}), 200
     except Exception as e:
@@ -578,12 +599,12 @@ def process():
 # ----------------------------------------------------------------- Track 1: stored notes
 @app.get("/notes")
 def notes_list():
-    return jsonify(features.list_lectures())
+    return jsonify(features.list_lectures(get_current_user()))
 
 
 @app.get("/notes/<int:lecture_id>")
 def notes_detail(lecture_id):
-    lecture = features.get_lecture(lecture_id)
+    lecture = features.get_lecture(lecture_id, get_current_user())
     if lecture is None:
         return jsonify(error="Lecture not found."), 404
     return jsonify(lecture)
@@ -591,47 +612,52 @@ def notes_detail(lecture_id):
 
 @app.get("/flashcards")
 def flashcards_list():
-    return jsonify(features.list_flashcards(request.args.get("lecture_id", type=int)))
+    return jsonify(features.list_flashcards(get_current_user(), request.args.get("lecture_id", type=int)))
 
 
 @app.get("/reminders")
 def reminders_list():
-    return jsonify(features.list_reminders(include_done=request.args.get("all") == "1"))
+    return jsonify(features.list_reminders(get_current_user(), include_done=request.args.get("all") == "1"))
 
 
 @app.post("/reminders/<int:reminder_id>/done")
 def reminder_done(reminder_id):
-    if not features.mark_reminder_done(reminder_id):
+    if not features.mark_reminder_done(reminder_id, get_current_user()):
         return jsonify(error="Reminder not found."), 404
     return jsonify(ok=True)
 
 
 # ----------------------------------------------------------------- G8
+def percentile(values, pct):
+    if not values:
+        return None
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, max(0, math.ceil(len(ordered) * pct) - 1))]
 
-@app.route("/telemetry-summary", methods=["GET"])
+
+@app.get("/telemetry-summary")
 def telemetry_summary():
-    if not session_log:
+    user_id = get_current_user()
+    user_calls = [{k: v for k, v in entry.items() if k != "user_id"}
+                  for entry in session_log if entry.get("user_id") == user_id]
+    if not user_calls:
         return jsonify({"message": "No calls yet"})
-
-    confidences = [e["confidence"] for e in session_log]
-
+    confs = [e["confidence"] for e in user_calls if e["confidence"] is not None]
+    ktpm = [e["key_terms_per_minute"] for e in user_calls if e["key_terms_per_minute"] is not None]
     return jsonify({
-        "total_calls": len(session_log),
-        "avg_confidence":
-            round(statistics.mean(confidences), 3),
-        "min_confidence":
-            round(min(confidences), 3),
-        "p95_stt_ms": round(sorted(
-            [e["stt_ms"] for e in session_log]
-        )[int(len(session_log)*0.95)-1], 1),
+        "total_calls": len(user_calls),
+        "avg_confidence": round(statistics.mean(confs), 3) if confs else None,
+        "min_confidence": round(min(confs), 3) if confs else None,
+        "avg_key_terms_per_minute": round(statistics.mean(ktpm), 2) if ktpm else None,
+        "p95_stt_ms": round(percentile([e["stt_ms"] for e in user_calls], 0.95), 1),
+        "p95_language_ms": round(percentile([e["language_ms"] for e in user_calls], 0.95), 1),
+        "p95_tts_ms": round(percentile([e["tts_ms"] for e in user_calls], 0.95), 1),
         "sentiment_breakdown": {
-            s: sum(1 for e in session_log
-                   if e["sentiment"] == s)
-            for s in
-            ["positive", "neutral", "negative"]
-        },
-        "calls": session_log[-10:]  # last 10
+            s: sum(1 for e in user_calls if e["sentiment"] == s)
+            for s in ["positive", "neutral", "negative", "mixed"]},
+        "calls": user_calls[-10:],
     })
+
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))
