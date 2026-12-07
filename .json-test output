@@ -1,0 +1,76 @@
+{
+  "analysis_chunks": 1,
+  "audio_mime_type": "audio/mp3",
+  "char_count": 212,
+  "confidence": 0.84,
+  "duration_seconds": 10.0,
+  "entities": [
+    {
+      "category": "Person",
+      "confidence": 0.98,
+      "subcategory": null,
+      "text": "Smith"
+    },
+    {
+      "category": "Event",
+      "confidence": 0.83,
+      "subcategory": null,
+      "text": "midterm exam"
+    },
+    {
+      "category": "DateTime",
+      "confidence": 0.98,
+      "subcategory": "Date",
+      "text": "Friday, December 11th"
+    },
+    {
+      "category": "Location",
+      "confidence": 0.72,
+      "subcategory": "Structural",
+      "text": "Wake Forest University"
+    }
+  ],
+  "key_phrases": [
+    "Wake Forest University",
+    "Professor Smith",
+    "midterm exam",
+    "light energy",
+    "chemical energy",
+    "Friday",
+    "December",
+    "Photosynthesis",
+    "plants"
+  ],
+  "key_terms_per_minute": 54.0,
+  "language": "en-US",
+  "sentiment": {
+    "confidence": 1.0,
+    "label": "neutral",
+    "scores": {
+      "negative": 0.0,
+      "neutral": 1.0,
+      "positive": 0.0
+    },
+    "sentences": [
+      {
+        "confidence": 1.0,
+        "sentiment": "neutral",
+        "text": "Professor Smith said the midterm exam is due on Friday, December 11th at Wake Forest University. "
+      },
+      {
+        "confidence": 1.0,
+        "sentiment": "neutral",
+        "text": "Photosynthesis converts light energy into chemical energy in plants."
+      }
+    ]
+  },
+  "stage_timings_ms": {
+    "convert_ms": 95.4,
+    "language_ms": 824.0,
+    "stt_ms": 2774.8,
+    "tts_ms": 1194.2
+  },
+  "summary_text": "Your memo mentions 9 key topics, including Wake Forest University, Professor Smith, midterm exam, light energy, and chemical energy. The overall tone is neutral. I detected 1 person, 1 event, 1 date, and 1 place.",
+  "transcript": "Professor Smith said the midterm exam is due on Friday, December 11th at Wake Forest University. Photosynthesis converts light energy into chemical energy in plants.",
+  "voice": "en-US-JennyNeural"
+}
